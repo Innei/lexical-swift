@@ -383,4 +383,264 @@ final class TextViewTests: XCTestCase {
     textView.insertText("…")
     XCTAssertEqual(textView.text, "He…")
   }
+
+  func testFirstCursorMoveAfterEmptyMarkedTextAndInsertDoesNotJumpToStart() throws {
+    let view = LexicalView(editorConfig: EditorConfig(theme: Theme(), plugins: []), featureFlags: FeatureFlags())
+    let textView = view.textView
+
+    // Simulate a Chinese IME starting marked composition at offset 0, clearing it with empty marked text,
+    // then committing the candidate and inserting predictive continuations via insertText.
+    textView.setMarkedText("xiandi", selectedRange: NSRange(location: 6, length: 0))
+    XCTAssertNotNil(textView.markedTextRange)
+    textView.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+    XCTAssertNil(textView.markedTextRange)
+    XCTAssertEqual(textView.text, "")
+    XCTAssertNil(textView.interceptNextSelectionChangeAndReplaceWithRange)
+
+    let first = "先帝创业未半而中道崩殂，"
+    let second = "今天下三分，益州疲弊，此诚危急存亡之秋也。"
+    textView.insertText(first)
+    textView.insertText(second)
+    XCTAssertEqual(textView.text, first + second)
+
+    // First cursor move into the middle must stay at the target offset instead of snapping to 0.
+    let target = (first as NSString).length
+    textView.selectedRange = NSRange(location: target, length: 0)
+    XCTAssertEqual(textView.selectedRange, NSRange(location: target, length: 0))
+
+    textView.insertText("！")
+    XCTAssertEqual(textView.text, first + "！" + second)
+
+    // Subsequent cursor move also lands accurately.
+    let secondTarget = target + 4
+    textView.selectedRange = NSRange(location: secondTarget, length: 0)
+    XCTAssertEqual(textView.selectedRange, NSRange(location: secondTarget, length: 0))
+    textView.insertText("？")
+    XCTAssertEqual(textView.text, first + "！" + "今天下" + "？" + "三分，益州疲弊，此诚危急存亡之秋也。")
+  }
+
+  func testFirstCursorMoveAfterMidSentenceEmptyMarkedTextDoesNotSnapBack() throws {
+    let view = LexicalView(editorConfig: EditorConfig(theme: Theme(), plugins: []), featureFlags: FeatureFlags())
+    let textView = view.textView
+
+    textView.insertText("前缀")
+    textView.setMarkedText("ceshi", selectedRange: NSRange(location: 5, length: 0))
+    textView.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+    textView.insertText("测试内容后续文本")
+
+    let target = 5
+    textView.selectedRange = NSRange(location: target, length: 0)
+    XCTAssertEqual(textView.selectedRange, NSRange(location: target, length: 0))
+    textView.insertText("X")
+    XCTAssertEqual(textView.text, "前缀测试内X容后续文本")
+  }
+
+  func testReplaceCharactersSynchronousOverrideStillInterceptsAndExpiresAfterTurn() throws {
+    let view = LexicalView(editorConfig: EditorConfig(theme: Theme(), plugins: []), featureFlags: FeatureFlags())
+    let textView = view.textView
+    guard let textStorage = textView.textStorage as? TextStorage else {
+      XCTFail()
+      return
+    }
+
+    textView.insertText("helo world")
+    // Synchronous UIKit autocomplete override in the same turn still restores the post-replacement caret.
+    textStorage.replaceCharacters(in: NSRange(location: 0, length: 4), with: "hello")
+    textView.selectedRange = NSRange(location: 0, length: 0)
+    XCTAssertEqual(textView.selectedRange, NSRange(location: 5, length: 0))
+
+    // If UIKit does not emit a synchronous override, the pending interception expires after the current turn
+    // so a later tap moves the caret on the very first attempt.
+    textStorage.replaceCharacters(in: NSRange(location: 6, length: 5), with: "there")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    XCTAssertNil(textView.interceptNextSelectionChangeAndReplaceWithRange)
+    textView.selectedRange = NSRange(location: 2, length: 0)
+    XCTAssertEqual(textView.selectedRange, NSRange(location: 2, length: 0))
+    textView.insertText("!")
+    XCTAssertEqual(textView.text, "he!llo there")
+  }
+
+  func testInsertTextAfterReplaceCharactersClearsPendingSelectionInterception() throws {
+    let view = LexicalView(editorConfig: EditorConfig(theme: Theme(), plugins: []), featureFlags: FeatureFlags())
+    let textView = view.textView
+    guard let textStorage = textView.textStorage as? TextStorage else {
+      XCTFail()
+      return
+    }
+
+    textView.insertText("He..")
+    textStorage.replaceCharacters(in: NSRange(location: 3, length: 1), with: NSAttributedString(string: ""))
+    textStorage.replaceCharacters(in: NSRange(location: 2, length: 1), with: NSAttributedString(string: ""))
+    textView.insertText("… more text")
+    XCTAssertNil(textView.interceptNextSelectionChangeAndReplaceWithRange)
+
+    // Even synchronously in the same runloop turn, moving the caret must not snap back to offset 2.
+    textView.selectedRange = NSRange(location: 7, length: 0)
+    XCTAssertEqual(textView.selectedRange, NSRange(location: 7, length: 0))
+    textView.insertText("!")
+    XCTAssertEqual(textView.text, "He… mor!e text")
+  }
+
+  private func adjustSelection(_ textView: UITextView, byCharacterOffset offset: Int) {
+    guard let current = textView.selectedTextRange?.end,
+      let moved = textView.position(from: current, offset: offset),
+      let range = textView.textRange(from: moved, to: moved)
+    else {
+      XCTFail("Failed to adjust selection by \(offset)")
+      return
+    }
+    textView.selectedTextRange = range
+  }
+
+  func testPairedPunctuationAdjustTextPositionMatchesStandardUITextView() throws {
+    let lexicalView = LexicalView(editorConfig: EditorConfig(theme: Theme(), plugins: []), featureFlags: FeatureFlags())
+    let lexical = lexicalView.textView
+    let baseline = UITextView()
+
+    // Mirrors WeType / third-party Chinese IME flow: marked text -> empty marked text clear -> commit ->
+    // paired brackets/quotes via insertText + UITextDocumentProxy.adjustTextPosition(-1).
+    for tv in [baseline, lexical] as [UITextView] {
+      tv.setMarkedText("wwxbuurufa", selectedRange: NSRange(location: 10, length: 0))
+      tv.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+      tv.insertText("微信输入法兼容")
+
+      // Chinese parentheses at end
+      tv.insertText("（）")
+      adjustSelection(tv, byCharacterOffset: -1)
+      XCTAssertEqual(tv.selectedRange, NSRange(location: 8, length: 0))
+      tv.insertText("哈")
+      XCTAssertEqual(tv.text, "微信输入法兼容（哈）")
+      XCTAssertEqual(tv.selectedRange, NSRange(location: 9, length: 0))
+
+      // Chinese double quotes at end
+      adjustSelection(tv, byCharacterOffset: 1)
+      tv.insertText("“”")
+      adjustSelection(tv, byCharacterOffset: -1)
+      XCTAssertEqual(tv.selectedRange, NSRange(location: 11, length: 0))
+      tv.insertText("测")
+      XCTAssertEqual(tv.text, "微信输入法兼容（哈）“测”")
+
+      // English parentheses & double quotes in the middle of existing text
+      tv.selectedRange = NSRange(location: 4, length: 0)
+      tv.insertText("()")
+      adjustSelection(tv, byCharacterOffset: -1)
+      XCTAssertEqual(tv.selectedRange, NSRange(location: 5, length: 0))
+      tv.insertText("a")
+      XCTAssertEqual(tv.text, "微信输入(a)法兼容（哈）“测”")
+
+      tv.selectedRange = NSRange(location: 7, length: 0)
+      tv.insertText("\"\"")
+      adjustSelection(tv, byCharacterOffset: -1)
+      XCTAssertEqual(tv.selectedRange, NSRange(location: 8, length: 0))
+      tv.insertText("b")
+      XCTAssertEqual(tv.text, "微信输入(a)\"b\"法兼容（哈）“测”")
+    }
+
+    XCTAssertEqual(lexical.text, baseline.text)
+    XCTAssertEqual(lexical.selectedRange, baseline.selectedRange)
+  }
+
+  func testDirectInsertCommitFromMarkedTextAndPairedPunctuation() throws {
+    let view = LexicalView(editorConfig: EditorConfig(theme: Theme(), plugins: []), featureFlags: FeatureFlags())
+    let textView = view.textView
+
+    // Keyboard commits marked text directly via insertText without calling setMarkedText("", ...) first.
+    textView.setMarkedText("weixin", selectedRange: NSRange(location: 6, length: 0))
+    XCTAssertNotNil(textView.markedTextRange)
+    textView.insertText("微信")
+    XCTAssertEqual(textView.text, "微信")
+    XCTAssertNil(textView.markedTextRange)
+
+    textView.insertText("（）")
+    adjustSelection(textView, byCharacterOffset: -1)
+    XCTAssertEqual(textView.selectedRange, NSRange(location: 3, length: 0))
+    textView.insertText("好")
+    XCTAssertEqual(textView.text, "微信（好）")
+  }
+
+  func testUITextInputReplaceWithPairedQuotesAndSynchronousCaretBackstep() throws {
+    let view = LexicalView(editorConfig: EditorConfig(theme: Theme(), plugins: []), featureFlags: FeatureFlags())
+    let textView = view.textView
+    let baseline = UITextView()
+
+    for tv in [baseline, textView] as [UITextView] {
+      tv.insertText("前缀后缀")
+      let start = tv.position(from: tv.beginningOfDocument, offset: 2)!
+      let range = tv.textRange(from: start, to: start)!
+      tv.replace(range, withText: "“”")
+      adjustSelection(tv, byCharacterOffset: -1)
+      tv.insertText("中")
+    }
+
+    XCTAssertEqual(baseline.text, "前缀“中”后缀")
+    XCTAssertEqual(textView.text, baseline.text)
+    XCTAssertEqual(textView.selectedRange, baseline.selectedRange)
+  }
+
+  func testSetMarkedTextDoesNotEmitIntermediateNonZeroSelectionToExternalDelegate() throws {
+    final class DelegateSpy: NSObject, UITextViewDelegate {
+      var selectionSnapshots: [(range: NSRange, hasMarkedText: Bool)] = []
+      var changeSnapshots: [(text: String, range: NSRange, hasMarkedText: Bool)] = []
+
+      func textViewDidChangeSelection(_ textView: UITextView) {
+        selectionSnapshots.append((textView.selectedRange, textView.markedTextRange != nil))
+      }
+
+      func textViewDidChange(_ textView: UITextView) {
+        changeSnapshots.append((textView.text ?? "", textView.selectedRange, textView.markedTextRange != nil))
+      }
+    }
+
+    let view = LexicalView(editorConfig: EditorConfig(theme: Theme(), plugins: []), featureFlags: FeatureFlags())
+    let textView = view.textView
+    let spy = DelegateSpy()
+    textView.delegate = spy
+
+    textView.insertText("@")
+    spy.selectionSnapshots.removeAll()
+    spy.changeSnapshots.removeAll()
+
+    textView.setMarkedText("ne\u{2006}on", selectedRange: NSRange(location: 5, length: 0))
+
+    XCTAssertTrue(
+      spy.selectionSnapshots.allSatisfy { !($0.range.length > 0 && !$0.hasMarkedText) },
+      "Reconciler temporary selection must not leak to externalDelegate during setMarkedText: \(spy.selectionSnapshots)"
+    )
+    XCTAssertGreaterThanOrEqual(spy.changeSnapshots.count, 1)
+    XCTAssertTrue(
+      spy.changeSnapshots.allSatisfy { $0.text == "@ne\u{2006}on" && $0.range == NSRange(location: 6, length: 0) && $0.hasMarkedText },
+      "Every textViewDidChange snapshot during setMarkedText must reflect the final marked state: \(spy.changeSnapshots)"
+    )
+
+    textView.unmarkText()
+    XCTAssertNil(textView.markedTextRange)
+    XCTAssertFalse(textView.editor.isComposing())
+    XCTAssertNil(textView.interceptNextSelectionChangeAndReplaceWithRange)
+  }
+
+  func testPerformProgrammaticUpdateValidatesBoundsAndClearsMarkedTextInOnePass() throws {
+    let view = LexicalView(editorConfig: EditorConfig(theme: Theme(), plugins: []), featureFlags: FeatureFlags())
+    let textView = view.textView
+    textView.insertText("前缀 @")
+    textView.setMarkedText("ne\u{2006}on", selectedRange: NSRange(location: 5, length: 0))
+    XCTAssertNotNil(textView.markedTextRange)
+
+    // Out-of-bounds range must fail before touching active IME marked text.
+    let rejected = textView.performProgrammaticUpdate(replacing: NSRange(location: 0, length: 99)) { selection in
+      try selection.insertText("bad")
+    }
+    XCTAssertFalse(rejected)
+    XCTAssertNotNil(textView.markedTextRange)
+    XCTAssertEqual(textView.text, "前缀 @ne\u{2006}on")
+
+    // Valid range clears marked text and applies replacement in a single reconcile pass.
+    let applied = textView.performProgrammaticUpdate(replacing: NSRange(location: 3, length: 6)) { selection in
+      try selection.insertText("Neon ")
+    }
+    XCTAssertTrue(applied)
+    XCTAssertNil(textView.markedTextRange)
+    XCTAssertFalse(textView.editor.isComposing())
+    XCTAssertEqual(textView.text, "前缀 Neon ")
+    XCTAssertEqual(textView.selectedRange, NSRange(location: 8, length: 0))
+  }
 }
